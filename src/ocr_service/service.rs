@@ -1,0 +1,123 @@
+use std::{env, error::Error};
+
+use dotenvy::dotenv;
+use sqlx::{postgres::PgPoolOptions, Pool, Postgres};
+use tokio::{fs::{self, File}, io::AsyncWriteExt};
+
+use crate::ocr_service::{db_utils::ocr_job_enqueue_fail, value::{OcrServiceError, Task}};
+
+pub async fn run() -> Result<(), Box<dyn Error>> {
+    dotenv().ok();
+
+    let base_dir = format!("{}/files", env!("CARGO_MANIFEST_DIR"));
+    fs::create_dir_all(&base_dir).await?;
+
+    let db_url = env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let db = PgPoolOptions::new()
+        .connect(&db_url)
+        .await
+        .expect("Failed to connect to DB");
+    loop {
+        match get_ocr_task().await {
+            Ok(Some(val)) => {
+                dbg!(&val);
+                if let Err(e) = process(val.clone(), &base_dir).await {
+                    eprintln!("Error while splitting {}", e);
+                    fail_job(&db.clone(), val).await;
+                }
+                continue;
+            },
+            Ok(None) => {
+                continue;
+            },
+            Err(_) => {
+                eprintln!("error");
+                continue;
+            }
+        }
+    }
+}
+
+async fn get_ocr_task() -> Result<Option<Task>, OcrServiceError> {
+    let client  = reqwest::Client::new();
+    let url = "http://127.0.0.1:8080/task?task_type=ocr&timeout=10";
+    let res = client.get(url)
+        .send()
+        .await
+        .map_err(|e| OcrServiceError::Failed(e.to_string()))?;
+    if res.status().is_success() {
+        let task: Option<Task> = res
+            .json()
+            .await
+            .map_err(|e| OcrServiceError::Failed(e.to_string()))?;
+        Ok(task)
+    } else {
+        Err(OcrServiceError::Failed("INTERNAL SERVICE ERROR".to_string()))
+    }
+}
+
+async fn download_file(base_dir: &str, file_url: &str, job_id: &str) -> Result<Option<String>, OcrServiceError> {
+    let file_path = format!("{}/{}", base_dir, job_id);
+    let mut res = reqwest::get(file_url).await.map_err(|e| OcrServiceError::Failed(e.to_string()))?;
+    if !res.status().is_success() {
+        return Err(OcrServiceError::Failed(format!(
+            "HTTP error: {}",
+            res.status()
+        )));
+    }
+    let mut dest = File::create(&file_path).await.map_err(|e| OcrServiceError::Failed(e.to_string()))?;
+    loop {
+        match res.chunk().await {
+            Ok(Some(chunk)) => {
+                dest.write_all(&chunk).await.map_err(|e| OcrServiceError::Failed(e.to_string()))?;
+            },
+            Ok(None) => break,
+            Err(e) => {
+                return Err(OcrServiceError::Failed(e.to_string()));
+            }
+        }
+    }
+    Ok(Some(file_path))
+}
+
+async fn process(task: Task, base_dir: &str) -> Result<(), OcrServiceError> {
+    let file_path = match download_file(base_dir, &task.file_url, &task.job_id).await {
+        Ok(Some(val)) => val,
+        Ok(None) => {
+            return Err(OcrServiceError::Failed(("FILE NOT FOUND".to_string())))
+        },
+        Err(e) => {
+            return Err(e)
+        }
+    };
+    let bytes = fs::read(file_path).await.map_err(|e| OcrServiceError::Failed(e.to_string()))?;
+    let out = pdf_extract::extract_text_from_mem(&bytes).map_err(|e| OcrServiceError::Failed(e.to_string()))?;
+
+    dbg!(&task.page_number);
+    //TODO:
+    //OCR service will push the result to results table, and update the count of page completed in
+    //jobs table. When pages completed == total pages we need to create a aggregate task
+    //which will need the foreign key of the original job, so we need to find a way to pass the
+    //original job id here instead of the ocr_job_id
+ 
+    Ok(())
+}
+
+async fn fail_job(db: &Pool<Postgres>, task: Task) {
+    let task = Task {
+        job_id: task.job_id.clone(),
+        task_type: "ocr".to_string(),
+        file_url: task.file_url.clone(),
+        retry_left: task.retry_left - 1,
+        page_number: None,
+        root_job_id: task.root_job_id
+    };
+    let client  = reqwest::Client::new();
+    let url = "http://127.0.0.1:8080/push";
+    match client.post(url).json(&task).send().await {
+        Ok(_) => (),
+        Err(_) => {
+            let _ = ocr_job_enqueue_fail(db, &task.job_id).await.map_err(|e| OcrServiceError::Failed(e.to_string()));
+        }
+    }
+}
