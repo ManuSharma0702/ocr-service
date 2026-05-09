@@ -1,10 +1,11 @@
 use std::{env, error::Error};
 
 use dotenvy::dotenv;
+use reqwest::Client;
 use sqlx::{postgres::PgPoolOptions, Pool, Postgres};
 use tokio::{fs::{self, File}, io::AsyncWriteExt};
 
-use crate::ocr_service::{db_utils::ocr_job_enqueue_fail, value::{OcrServiceError, Task}};
+use crate::{ocr_service::{db_utils::{agg_job_enqueue_fail, agg_job_enqueue_success, create_agg_job, ocr_job_enqueue_fail, store_result_in_db, update_page_complete_count}, value::{OcrServiceError, Task}}, retry_worker_service::service::RetryWorker};
 
 pub async fn run() -> Result<(), Box<dyn Error>> {
     dotenv().ok();
@@ -17,11 +18,17 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         .connect(&db_url)
         .await
         .expect("Failed to connect to DB");
+    
+    let retry_worker = RetryWorker::new(db.clone());
+
+    tokio::spawn(async move {
+        retry_worker.execute().await;
+    });
+
     loop {
         match get_ocr_task().await {
             Ok(Some(val)) => {
-                dbg!(&val);
-                if let Err(e) = process(val.clone(), &base_dir).await {
+                if let Err(e) = process(val.clone(), &base_dir, &db.clone()).await {
                     eprintln!("Error while splitting {}", e);
                     fail_job(&db.clone(), val).await;
                 }
@@ -80,26 +87,60 @@ async fn download_file(base_dir: &str, file_url: &str, job_id: &str) -> Result<O
     Ok(Some(file_path))
 }
 
-async fn process(task: Task, base_dir: &str) -> Result<(), OcrServiceError> {
-    let file_path = match download_file(base_dir, &task.file_url, &task.job_id).await {
+async fn process(task: Task, base_dir: &str, db: &Pool<Postgres>) -> Result<(), OcrServiceError> {
+    let file_path = match download_file(base_dir, &task.file_url.unwrap(), &task.job_id).await {
         Ok(Some(val)) => val,
         Ok(None) => {
-            return Err(OcrServiceError::Failed(("FILE NOT FOUND".to_string())))
+            return Err(OcrServiceError::Failed("FILE NOT FOUND".to_string()));
         },
         Err(e) => {
-            return Err(e)
+            return Err(e);
         }
     };
     let bytes = fs::read(file_path).await.map_err(|e| OcrServiceError::Failed(e.to_string()))?;
     let out = pdf_extract::extract_text_from_mem(&bytes).map_err(|e| OcrServiceError::Failed(e.to_string()))?;
+    process_completion(db, &task.root_job_id, out).await?;
+    Ok(())
+}
 
-    dbg!(&task.page_number);
+async fn process_completion(db: &Pool<Postgres>, root_job_id: &str, result: String) -> Result<(), OcrServiceError> {
     //TODO:
     //OCR service will push the result to results table, and update the count of page completed in
     //jobs table. When pages completed == total pages we need to create a aggregate task
     //which will need the foreign key of the original job, so we need to find a way to pass the
-    //original job id here instead of the ocr_job_id
- 
+    //original job id here instead of the ocr_job_id, on any error fail the job.
+
+    store_result_in_db(db, root_job_id, result).await?;
+    //On successful store, update page
+    let is_completed = update_page_complete_count(db, root_job_id).await?; 
+    if is_completed {
+        //if completed, create task in db, on success push task to queue.
+        let d = create_agg_job(db, root_job_id).await?;
+        let task = Task {
+            task_type: "aggregate".to_string(),
+            job_id: d.id.to_string(),
+            retry_left: 5,
+            file_url: None,
+            page_number: None,
+            root_job_id: root_job_id.to_string()
+        };
+        push_agg_task(db, task).await?;
+    }
+    Ok(())
+}
+
+async fn push_agg_task(db: &Pool<Postgres>, task: Task) -> Result<(), OcrServiceError> {
+    let client  = Client::new();
+    let url = "http://127.0.0.1:8080/push";
+    match client.post(url).json(&task).send().await {
+        Ok(_) => {
+            agg_job_enqueue_success(db, &task.job_id).await.map_err(|e| OcrServiceError::Failed(e.to_string()))?;
+
+        },
+        Err(_) => {
+            agg_job_enqueue_fail(db, &task.job_id).await.map_err(|e| OcrServiceError::Failed(e.to_string()))?;
+        }
+    }
     Ok(())
 }
 
