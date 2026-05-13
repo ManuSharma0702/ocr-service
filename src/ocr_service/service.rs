@@ -99,18 +99,21 @@ async fn process(task: Task, base_dir: &str, db: &Pool<Postgres>) -> Result<(), 
     };
     let bytes = fs::read(file_path).await.map_err(|e| OcrServiceError::Failed(e.to_string()))?;
     let out = pdf_extract::extract_text_from_mem(&bytes).map_err(|e| OcrServiceError::Failed(e.to_string()))?;
-    process_completion(db, &task.root_job_id, out).await?;
+    let page_number = task
+        .page_number
+        .ok_or(OcrServiceError::Failed("Page number not present".to_string()))?;
+    process_completion(db, &task.root_job_id, out, page_number).await?;
     Ok(())
 }
 
-async fn process_completion(db: &Pool<Postgres>, root_job_id: &str, result: String) -> Result<(), OcrServiceError> {
+async fn process_completion(db: &Pool<Postgres>, root_job_id: &str, result: String, page_number: i32) -> Result<(), OcrServiceError> {
     //TODO:
     //OCR service will push the result to results table, and update the count of page completed in
     //jobs table. When pages completed == total pages we need to create a aggregate task
     //which will need the foreign key of the original job, so we need to find a way to pass the
     //original job id here instead of the ocr_job_id, on any error fail the job.
 
-    store_result_in_db(db, root_job_id, result).await?;
+    store_result_in_db(db, root_job_id, result, page_number).await?;
     //On successful store, update page
     let is_completed = update_page_complete_count(db, root_job_id).await?; 
     if is_completed {

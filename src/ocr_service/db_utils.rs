@@ -7,7 +7,8 @@ use crate::ocr_service::value::OcrServiceError;
 
 struct RowData {
     root_job_id: Uuid,
-    result: String
+    result: String,
+    page_number:i32
 }
 
 #[derive(FromRow)]
@@ -55,26 +56,28 @@ pub async fn ocr_job_enqueue_fail(db_conn: &Pool<Postgres>, job_id: &str) -> Res
 async fn insert_row(db: &Pool<Postgres>, row: RowData) -> Result<RowDataResult, OcrServiceError> {
     let data = sqlx::query_as::<_, RowDataResult>(
         r#"
-        INSERT INTO results (job_id, data)
-        VALUES ($1, $2)
+        INSERT INTO results (job_id, data, page_number)
+        VALUES ($1, $2, $3)
         RETURNING id, job_id as root_job_id
         "#
     )
     .bind(row.root_job_id)
     .bind(row.result)
+    .bind(row.page_number)
     .fetch_one(db)
     .await
     .map_err(|e| OcrServiceError::Failed(e.to_string()))?;
     Ok(data)
 }
 
-pub async fn store_result_in_db(db: &Pool<Postgres>, root_job_id: &str, result: String) -> Result<RowDataResult, OcrServiceError> {
+pub async fn store_result_in_db(db: &Pool<Postgres>, root_job_id: &str, result: String, page_number: i32) -> Result<RowDataResult, OcrServiceError> {
     let uuid = Uuid::from_str(&root_job_id).map_err(
         |e| OcrServiceError::Failed(e.to_string())
     )?;
     let row_data = RowData {
         root_job_id: uuid,
-        result
+        result,
+        page_number
     };
     let res = insert_row(db, row_data).await?;
     Ok(res)
